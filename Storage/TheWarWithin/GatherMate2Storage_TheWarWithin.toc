@@ -1,4 +1,4 @@
-## Interface: 120105,120107
+## Interface: 120107,120200
 ## Title: GatherMate2: Storage for The War Within
 ## Author: nevcairiel
 ## Group: GatherMate2
