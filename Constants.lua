@@ -186,7 +186,7 @@ local node_ids = {
 		["Copper Vein"] = {
 			id = 201,
 			variants = {
-				"Poor Copper Vein"
+				"Poor Copper Vein", "Chunk of Amber", "Large Chunk of Amber"
 			}
 		},
 		["Tin Vein"] 						= 202,
