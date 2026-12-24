@@ -101,7 +101,7 @@ local function showPin(self)
 	if (self.title) then
 		local x, _y = self:GetCenter()
 		local parentX, _parentY = UIParent:GetCenter()
-		if ( x > parentX ) then
+		if ( x and parentX and x > parentX ) then
 			GameTooltip:SetOwner(self, "ANCHOR_LEFT")
 		else
 			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
