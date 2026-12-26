@@ -13,6 +13,8 @@ local pinCache = {}
 -- last x,y of the player.
 -- total number of pins we have created
 local lastXY, lastYY, pinCount = 0, 0, 0
+-- last position/facing/radius used for a full minimap DB scan
+local lastFullX, lastFullY, lastFullFacing, lastFullRadius
 -- reference to the pin generating the UIDropDown
 local pinClickedOn
 -- our current zone
@@ -27,8 +29,10 @@ local minimapShape
 local mapRadius, minimapWidth, minimapHeight, minimapScale, lastFacing, lastZoom
 local minimapStrata, minimapFrameLevel
 -- math function cache
-local math_sin, math_cos, max = math.sin, math.cos, math.max
+local math_sin, math_cos, math_sqrt, max, min = math.sin, math.cos, math.sqrt, math.max, math.min
 local sin, cos
+local BORDER_RADIUS_SQ = 0.9 * 0.9
+local trackDistanceSq = 100 * 100
 -- API function cache
 local GetProfessionInfo = GetProfessionInfo
 local format = string.format
@@ -65,6 +69,11 @@ local continentZoneList = {
 ]]
 local function recyclePin(pin)
 	pin:Hide()
+	if pin.isCircle then
+		pin.texture:ClearAllPoints()
+		pin.texture:SetAllPoints()
+		pin.isCircle = false
+	end
 	pin.coords = nil
 	pin.nodeType = nil
 	pin.zone = nil
@@ -72,6 +81,8 @@ local function recyclePin(pin)
 	pin.worldmap = false
 	pin.nodeID = 0
 	pin.keep = nil
+	pin.shown = false
+	pin.lastAlpha = nil
 	pinCache[pin] = true
 end
 --[[
@@ -230,6 +241,7 @@ local last_update = 0
 local fullInit = false
 function Display:OnEnable()
 	db = GatherMate.db.profile
+	trackDistanceSq = db.trackDistance * db.trackDistance
 
 	trackingCircle = self.trackingCircle
 	nodeTextures = GatherMate.nodeTextures
@@ -239,11 +251,13 @@ function Display:OnEnable()
 		GatherMate.Visible = {}
 		self.updateFrame = CreateFrame("Frame")
 		self.updateFrame:SetScript("OnUpdate", function(frame, elapsed)
+			if not db.showMinimap or not Minimap:IsVisible() then return end
 			last_update = last_update + elapsed
 			if last_update > 2 or forceNextUpdate then
-				Display:UpdateMiniMap(true)
+				local force = forceNextUpdate
 				last_update = 0
 				forceNextUpdate = false
+				Display:UpdateMiniMap(force)
 			else
 				Display:UpdateIconPositions()
 			end
@@ -286,11 +300,14 @@ function Display:UnregisterMapEvents()
 	self:UnregisterMessage("GatherMate2Cleanup")
 	clearpins(worldmapPins)
 	clearpins(minimapPins)
+	minimapPinCount = 0
+	lastFullX, lastFullY = nil, nil
 	self.updateFrame:Hide()
 end
 
 -- Disable the mod
 function Display:OnDisable()
+	fullInit = false
 	self:UnregisterMapEvents()
 	self:UnregisterEvent("SKILL_LINES_CHANGED")
 	self:UnregisterEvent("MINIMAP_UPDATE_TRACKING")
@@ -304,22 +321,30 @@ function Display:PlayerZoneChanged()
 	if GatherMate.phasing[newZone] then newZone = GatherMate.phasing[newZone] end
 	if newZone ~= zone then
 		zone = newZone
-		self:UpdateMiniMap(true)
+		if fullInit then
+			self:UpdateMiniMap(true)
+		end
+	end
+end
+
+local function updateProfessions(...)
+	for i = 1, select("#", ...) do
+		local key = select(i, ...)
+		if key then
+			local name = GetProfessionInfo(key)
+			if profession_to_skill[name] then
+				have_prof_skill[profession_to_skill[name]] = true
+			end
+		end
 	end
 end
 
 function Display:SKILL_LINES_CHANGED()
-	for k,v in pairs(have_prof_skill) do
-		have_prof_skill[k] = nil
+	wipe(have_prof_skill)
+	updateProfessions(GetProfessions())
+	if fullInit then
+		self:UpdateMaps()
 	end
-
-	for index, key in pairs({GetProfessions()}) do
-		local name = GetProfessionInfo(key)
-		if profession_to_skill[name] then
-			have_prof_skill[profession_to_skill[name]] = true
-		end
-	end
-	self:UpdateMaps()
 end
 
 function Display:MINIMAP_UPDATE_TRACKING()
@@ -334,28 +359,44 @@ function Display:MINIMAP_UPDATE_TRACKING()
 			end
 		end
 	end
-	self:UpdateMaps()
+	if fullInit then
+		self:UpdateMaps()
+	end
 end
 
 local digSites = {}
+local digSitesLoaded = false
 
-function Display:DigsitesChanged()
-	table.wipe(digSites)
+local function ScanDigsites()
+	wipe(digSites)
 	for continent in pairs(continentZoneList) do
 		local digSitesOnMap = C_ResearchInfo.GetDigSitesForMap(continent)
-		for i, digSiteInfo in ipairs(digSitesOnMap) do
-			local positionMapInfo = C_Map.GetMapInfoAtPosition(continent, digSiteInfo.position.x, digSiteInfo.position.y)
-			if positionMapInfo and positionMapInfo.mapID ~= continent then
-				digSites[positionMapInfo.mapID] = true
+		if digSitesOnMap then
+			for i, digSiteInfo in ipairs(digSitesOnMap) do
+				local positionMapInfo = C_Map.GetMapInfoAtPosition(continent, digSiteInfo.position.x, digSiteInfo.position.y)
+				if positionMapInfo and positionMapInfo.mapID ~= continent then
+					digSites[positionMapInfo.mapID] = true
+				end
 			end
 		end
 	end
+	digSitesLoaded = true
+end
+
+function Display:DigsitesChanged()
+	wipe(digSites)
+	digSitesLoaded = false
 	self:UpdateMaps()
 end
 
 local function IsActiveDigSite()
-	local showDig = C_CVar.GetCVarBool("digSites")
-	return digSites[zone] and showDig
+	if not C_CVar.GetCVarBool("digSites") then
+		return false
+	end
+	if not digSitesLoaded then
+		ScanDigsites()
+	end
+	return digSites[zone] and true or false
 end
 
 function Display:UpdateVisibility()
@@ -414,6 +455,7 @@ end
 
 function Display:ConfigChanged()
 	db = GatherMate.db.profile
+	trackDistanceSq = db.trackDistance * db.trackDistance
 	self:UpdateMaps()
 	-- TODO filter prefs
 end
@@ -446,6 +488,7 @@ function Display:getMapPin()
 	pin:SetScript("OnLeave", hidePin)
 	pin:SetScript("OnClick", pinClick)
 	pin:Hide()
+	pin.shown = false
 	return pin
 end
 --[[
@@ -484,7 +527,7 @@ function Display:addMiniPin(pin, refresh)
 	-- calculate relative position and distance to the player
 	local dist_2 = xDist*xDist + yDist*yDist
 	-- if distance <= db.trackDistance, convert to the circle texture
-	if (not pin.isCircle or refresh) and trackShow[pin.nodeType] and dist_2 <= db.trackDistance^2 then
+	if (not pin.isCircle or refresh) and trackShow[pin.nodeType] and dist_2 <= trackDistanceSq then
 		pin.texture:SetTexture(trackingCircle)
 		local t = db.trackColors[pin.nodeType]
 		pin.texture:SetVertexColor(t.Red, t.Green, t.Blue, t.Alpha)
@@ -496,7 +539,7 @@ function Display:addMiniPin(pin, refresh)
 		pin.texture:SetPoint("TOPLEFT", -1, 1)
 		pin.texture:SetPoint("BOTTOMRIGHT", -1, 1)
 	-- if distance > 100, set back to the node texture
-	elseif (pin.isCircle or refresh) and dist_2 > db.trackDistance^2 then
+	elseif (pin.isCircle or refresh) and dist_2 > trackDistanceSq then
 		pin:SetHeight(12 * db.miniscale / minimapScale)
 		pin:SetWidth(12 * db.miniscale / minimapScale)
 		pin.texture:SetTexture(nodeTextures[pin.nodeType][pin.nodeID])
@@ -534,13 +577,13 @@ function Display:addMiniPin(pin, refresh)
 	-- calculate distance from the center of the map
 	local dist
 	if isRound then
-		dist = (diffX*diffX + diffY*diffY) / 0.9^2
+		dist = (diffX*diffX + diffY*diffY) / BORDER_RADIUS_SQ
 	else
-		dist = max(diffX*diffX, diffY*diffY) / 0.9^2
+		dist = max(diffX*diffX, diffY*diffY) / BORDER_RADIUS_SQ
 	end
 	-- if distance > 1, then adapt node position to slide on the border, and set the node alpha accordingly
 	if dist > 1 then
-		dist = dist^0.5
+		dist = math_sqrt(dist)
 		diffX = diffX/dist
 		diffY = diffY/dist
 		alpha = 2 - dist
@@ -551,12 +594,19 @@ function Display:addMiniPin(pin, refresh)
 	end
 	-- finally show and SetPoint the pin
 	if db.nodeRange or alpha >= 1 then
-		pin:Show()
-		pin:ClearAllPoints()
+		if not pin.shown then
+			pin:Show()
+			pin.shown = true
+		end
 		pin:SetPoint("CENTER", Minimap, "CENTER", diffX * minimapWidth, -diffY * minimapHeight)
-		pin:SetAlpha(min(alpha,db.minimapAlpha))
-	else
+		local newAlpha = min(alpha, db.minimapAlpha)
+		if newAlpha ~= pin.lastAlpha then
+			pin:SetAlpha(newAlpha)
+			pin.lastAlpha = newAlpha
+		end
+	elseif pin.shown then
 		pin:Hide()
+		pin.shown = false
 	end
 end
 --[[
@@ -577,6 +627,8 @@ end
 
 function Display:UpdateMaps()
 	clearpins(minimapPins)
+	minimapPinCount = 0
+	lastFullX, lastFullY = nil, nil
 	-- Ask to update the visiblity for archaeology updates to blobs
 	self:UpdateVisibility()
 	self:UpdateMiniMap(true)
@@ -584,7 +636,7 @@ function Display:UpdateMaps()
 end
 
 function Display:UpdateIconPositions()
-	if not db.showMinimap or not Minimap:IsVisible() or  not zone then return end
+	if not db.showMinimap or not Minimap:IsVisible() or not zone then return end
 
 	-- get the current map  zoom
 	local zoom = Minimap:GetZoom()
@@ -629,6 +681,7 @@ function Display:UpdateIconPositions()
 		-- update upvalues for icon placement
 		lastXY, lastYY = x, y
 		lastFacing = facing
+		trackDistanceSq = db.trackDistance * db.trackDistance
 
 		if rotateMinimap then
 			sin = math_sin(facing)
@@ -648,7 +701,12 @@ end
 	we only care about nodes 1000 yards away
 ]]
 function Display:UpdateMiniMap(force)
-	if not db.showMinimap or not Minimap:IsVisible() then return end
+	if not db.showMinimap or not Minimap:IsVisible() then
+		if force then
+			forceNextUpdate = true
+		end
+		return
+	end
 
 	if not zone or zone == 0 then
 		zone = nil
@@ -673,6 +731,7 @@ function Display:UpdateMiniMap(force)
 	--  disable all pins if no position is available
 	if not x or not y or (rotateMinimap and not facing) then
 		minimapPinCount = 0
+		lastFullX, lastFullY = nil, nil
 		for k,v in pairs(minimapPins) do
 			recyclePin(v)
 			minimapPins[k] = nil
@@ -681,28 +740,44 @@ function Display:UpdateMiniMap(force)
 	end
 
 	local newScale = Minimap:GetScale()
-	if minimapScale ~= newScale then
-		minimapScale = newScale
-		force = true
-	end
+	local refresh = force or (minimapScale ~= newScale)
 
-	-- if the player moved, the zoom changed, or changed the facing (rotating map) - update nodes
-	if x ~= lastXY or y ~= lastYY or diffZoom or facing ~= lastFacing or force then
-		-- set upvalues to new settings
-		minimapShape = GetMinimapShape and self.minimapShapes[GetMinimapShape() or "ROUND"]
-		minimapWidth = Minimap:GetWidth() / 2
-		minimapHeight = Minimap:GetHeight() / 2
-		minimapStrata = Minimap:GetFrameStrata()
-		minimapFrameLevel = Minimap:GetFrameLevel() + 5
-		mapRadius = C_Minimap.GetViewRadius()
+	local newShape = GetMinimapShape and self.minimapShapes[GetMinimapShape() or "ROUND"]
+	local newWidth = Minimap:GetWidth() / 2
+	local newHeight = Minimap:GetHeight() / 2
+	local newStrata = Minimap:GetFrameStrata()
+	local newFrameLevel = Minimap:GetFrameLevel() + 5
+	local newRadius = C_Minimap.GetViewRadius()
 
+	local layoutChanged = newShape ~= minimapShape
+		or newWidth ~= minimapWidth
+		or newHeight ~= minimapHeight
+		or newStrata ~= minimapStrata
+		or newFrameLevel ~= minimapFrameLevel
+		or newRadius ~= lastFullRadius
+
+	-- if the player moved since the last full scan, zoom/layout changed, or forced - scan nearby nodes
+	if x ~= lastFullX or y ~= lastFullY or diffZoom or (newShape and facing ~= lastFullFacing) or layoutChanged or refresh then
 		local x1, y1 = GatherMate.HBD:GetZoneCoordinatesFromWorldInstance(x,y,instance,zone)
 		if not x1 then return end
+
+		-- set upvalues to new settings
+		minimapScale = newScale
+		minimapShape = newShape
+		minimapWidth = newWidth
+		minimapHeight = newHeight
+		minimapStrata = newStrata
+		minimapFrameLevel = newFrameLevel
+		mapRadius = newRadius
 
 		-- update upvalues for icon placement
 		lastZoom = zoom
 		lastFacing = facing
+		lastFullFacing = facing
 		lastXY, lastYY = x, y
+		lastFullX, lastFullY = x, y
+		lastFullRadius = newRadius
+		trackDistanceSq = db.trackDistance * db.trackDistance
 
 		if rotateMinimap then
 			sin = math_sin(facing)
@@ -714,7 +789,7 @@ function Display:UpdateMiniMap(force)
 				for coord, nodeID in GatherMate:FindNearbyNode(zone, x1, y1, db_type, mapRadius*nodeRange) do
 					local pin = self:getMiniPin(coord, nodeID, db_type, zone, (i * 1e14) + coord)
 					pin.keep = true
-					self:addMiniPin(pin, force)
+					self:addMiniPin(pin, refresh)
 				end
 			end
 		end
@@ -727,6 +802,21 @@ function Display:UpdateMiniMap(force)
 			else
 				minimapPinCount = minimapPinCount + 1
 				v.keep = nil
+			end
+		end
+	elseif facing ~= lastFacing or x ~= lastXY or y ~= lastYY then
+		-- only facing (on a round minimap) or intra-tick position changed; reposition existing pins
+		lastFacing = facing
+		lastXY, lastYY = x, y
+		if minimapPinCount > 0 then
+			mapRadius = newRadius
+			trackDistanceSq = db.trackDistance * db.trackDistance
+			if rotateMinimap then
+				sin = math_sin(facing)
+				cos = math_cos(facing)
+			end
+			for k,v in pairs(minimapPins) do
+				self:addMiniPin(v, false)
 			end
 		end
 	end
@@ -829,5 +919,6 @@ function Display:ReparentMinimapPins(parent)
 	for k, v in pairs(minimapPins) do
 		v:SetParent(parent)
 	end
+	lastFullX, lastFullY = nil, nil
 	self:UpdateIconPositions()
 end

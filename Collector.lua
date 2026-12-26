@@ -256,7 +256,7 @@ function Collector:addItem(skill,what)
 	if GatherMate.db.profile.dbLocks[node_type] then return	end
 
 	-- special case for fishing and gas extraction guage the pointing direction
-	if node_type == fishSpell or node_type == gasSpell then
+	if node_type == "Fishing" or node_type == "Extract Gas" then
 		local yw, yh = GatherMate.HBD:GetZoneSize(zone)
 		if yw == 0 or yh == 0 then return end -- No zone size data
 		x,y = self:GetFloatingNodeLocation(x, y, yw, yh)
