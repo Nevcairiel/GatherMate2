@@ -598,7 +598,7 @@ function CleanerUpdateFrame:OnUpdate(elapsed)
 		end
 	else
 		self:SetScript("OnUpdate",nil)
-		self.runing = false
+		self.running = false
 		self.cleanup = nil
 		GatherMate:Print(L["Cleanup Failed."])
 	end
